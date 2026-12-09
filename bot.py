@@ -45,11 +45,11 @@ RARITIES = {
 
 # Сколько очков даёт карточка каждой редкости. Меняй как хочешь.
 POINTS = {
-    "Common":       1,
-    "Rare":         3,
-    "Epic":         8,
-    "Legendary":    20,
-    "Mythic":       50,
+    "Common":       25,
+    "Rare":         35,
+    "Epic":         40,
+    "Legendary":    50,
+    "Mythic":       80,
     "Brainrot God": 120,
     "Secret":       300,
     "OG":           1000,
