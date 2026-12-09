@@ -2,6 +2,7 @@ import html
 import logging
 import os
 import random
+import sqlite3
 import time
 from pathlib import Path
 
@@ -22,9 +23,13 @@ if not TOKEN:
 # ID админов через запятую (переменная окружения ADMIN_IDS), например: 123456789,987654321
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
+# Путь к файлу базы данных (очки и коллекции игроков)
+DB_PATH = os.getenv("DB_PATH", "data.db")
+
 TRIGGER_WORDS = {"карточка", "/card", "брейнрот"}  # слова, на которые бот реагирует
 COOLDOWN_SECONDS = 25  # пауза между попытками у одного человека в одном чате
 IMAGES_DIR = Path("images")  # сюда кладёшь картинки: images/Tralalero Tralala.png
+TOP_SIZE = 10  # сколько игроков показывать в /top
 
 # Редкости: (шанс в «весах», эмодзи). Чем больше число — тем чаще выпадает.
 RARITIES = {
@@ -36,6 +41,18 @@ RARITIES = {
     "Brainrot God": (2.2, "🌈"),
     "Secret":       (1.5, "⬛"),
     "OG":           (0.3, "👑"),
+}
+
+# Сколько очков даёт карточка каждой редкости. Меняй как хочешь.
+POINTS = {
+    "Common":       1,
+    "Rare":         3,
+    "Epic":         8,
+    "Legendary":    20,
+    "Mythic":       50,
+    "Brainrot God": 120,
+    "Secret":       300,
+    "OG":           1000,
 }
 
 # Карточки: редкость -> список персонажей. Добавляй и меняй как хочешь.
@@ -56,8 +73,46 @@ logging.basicConfig(level=logging.WARNING)
 last_try: dict[tuple[int, int], float] = {}
 giveaways: dict[int, dict] = {}  # chat_id -> данные розыгрыша
 ALL_CARDS = {n.lower(): n for names in CARDS.values() for n in names}
+CARD_RARITY = {n: r for r, names in CARDS.items() for n in names}
+TOTAL_CARDS = len(CARD_RARITY)
 
 
+# ---------- база данных ----------
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS scores (
+        chat_id INTEGER, user_id INTEGER, name TEXT,
+        points INTEGER DEFAULT 0, cards INTEGER DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id))"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS inventory (
+        chat_id INTEGER, user_id INTEGER, card TEXT,
+        cnt INTEGER DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id, card))"""
+)
+db.commit()
+
+
+def save_roll(chat_id: int, user_id: int, name: str, card: str, points: int):
+    db.execute(
+        """INSERT INTO scores (chat_id, user_id, name, points, cards)
+           VALUES (?, ?, ?, ?, 1)
+           ON CONFLICT(chat_id, user_id) DO UPDATE SET
+             name = excluded.name,
+             points = points + excluded.points,
+             cards = cards + 1""",
+        (chat_id, user_id, name, points),
+    )
+    db.execute(
+        """INSERT INTO inventory (chat_id, user_id, card, cnt) VALUES (?, ?, ?, 1)
+           ON CONFLICT(chat_id, user_id, card) DO UPDATE SET cnt = cnt + 1""",
+        (chat_id, user_id, card),
+    )
+    db.commit()
+
+
+# ---------- выпадение карточек ----------
 def roll_card():
     names = list(RARITIES)
     weights = [RARITIES[r][0] for r in names]
@@ -88,9 +143,13 @@ async def give_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     rarity, name = roll_card()
     emoji = RARITIES[rarity][1]
+    pts = POINTS[rarity]
+    save_roll(chat.id, user.id, user.full_name, name, pts)
+
     caption = (
         f"{emoji} {html.escape(user.first_name)} получил карточку!\n\n"
-        f"<b>{name}</b>\nРедкость: <b>{rarity}</b>"
+        f"<b>{name}</b>\nРедкость: <b>{rarity}</b>\n"
+        f"Очки: <b>+{pts}</b>"
     )
 
     img = find_image(name)
@@ -130,10 +189,78 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     words = ", ".join(sorted(TRIGGER_WORDS))
     await update.effective_message.reply_text(
-        f"Привет! Напиши одно из слов: {words} — или команду /card, и я выдам случайную карточку."
+        f"Привет! Напиши одно из слов: {words} — или команду /card, и я выдам случайную карточку.\n\n"
+        f"/top — таблица лидеров чата\n"
+        f"/me — твоя статистика\n"
+        f"/points — сколько очков даёт каждая редкость"
     )
 
 
+# ---------- лидерборд и статистика ----------
+async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    rows = db.execute(
+        "SELECT name, points, cards FROM scores WHERE chat_id = ? "
+        "ORDER BY points DESC, cards DESC LIMIT ?",
+        (chat_id, TOP_SIZE),
+    ).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("Пока никто не получал карточек. Напиши «карточка»!")
+        return
+
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 <b>Таблица лидеров</b>\n"]
+    for i, (name, points, cards) in enumerate(rows):
+        place = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{place} {html.escape(name)} — <b>{points}</b> очк. ({cards} карт.)")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def me(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    row = db.execute(
+        "SELECT points, cards FROM scores WHERE chat_id = ? AND user_id = ?",
+        (chat_id, user.id),
+    ).fetchone()
+    if not row:
+        await update.effective_message.reply_text("У тебя пока нет карточек. Напиши «карточка»!")
+        return
+
+    points, cards = row
+    inv = db.execute(
+        "SELECT card, cnt FROM inventory WHERE chat_id = ? AND user_id = ?",
+        (chat_id, user.id),
+    ).fetchall()
+    unique = len(inv)
+    rank = db.execute(
+        "SELECT COUNT(*) + 1 FROM scores WHERE chat_id = ? AND points > ?",
+        (chat_id, points),
+    ).fetchone()[0]
+
+    # самая редкая карточка из коллекции
+    order = list(RARITIES)
+    best = max(inv, key=lambda x: order.index(CARD_RARITY.get(x[0], "Common")))[0] if inv else "—"
+
+    await update.effective_message.reply_text(
+        f"📊 <b>{html.escape(user.full_name)}</b>\n\n"
+        f"Место в топе: <b>{rank}</b>\n"
+        f"Очки: <b>{points}</b>\n"
+        f"Всего карточек: <b>{cards}</b>\n"
+        f"Уникальных: <b>{unique}/{TOTAL_CARDS}</b>\n"
+        f"Самая редкая: <b>{html.escape(best)}</b>",
+        parse_mode="HTML",
+    )
+
+
+async def points_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = ["💰 <b>Очки за карточки</b>\n"]
+    for rarity, (_, emoji) in RARITIES.items():
+        lines.append(f"{emoji} {rarity}: <b>{POINTS[rarity]}</b>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+# ---------- розыгрыши ----------
 async def giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -177,6 +304,9 @@ def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("card", give_card))
+    app.add_handler(CommandHandler("top", top))
+    app.add_handler(CommandHandler("me", me))
+    app.add_handler(CommandHandler("points", points_info))
     app.add_handler(CommandHandler("giveaway", giveaway))
     app.add_handler(CommandHandler("stopgiveaway", stop_giveaway))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
